@@ -2,64 +2,47 @@
 #include <Wire.h>
 #include <Adafruit_PWMServoDriver.h>
 
-enum Mode { RAW, TORQUE, IMPEDANCE };
-const Mode MODE = TORQUE;
-
 const int   CHANNEL    = 0;       // servo's channel on the PCA9685
 const int   SHUNT_PIN  = A0;
 const float SHUNT_OHMS = 0.1;
-const float VREF       = 5.0;     // analog input's full-scale voltage
-const float ADC_STEPS  = 1024;    // 4096 for a 12-bit board
-const float HOME_US    = 1416;   // rest position, in us (290 counts x 4.88 us)
-const float MAX_mA     = 5000;    // cut the servo above this current
+const float VREF       = 1.1;     // analog input's full-scale voltage (Uno's internal reference)
+const float ADC_STEPS  = 1024;
+const float MAX_mA     = 1200;    // cut the servo when the ~1 s average passes this
 
-const float ROCK_US    = 30;      // rock size, about 4 degrees each way
+const int   HOME = 290;           // rest position, in PCA9685 counts (1 count = 4.88 us)
+const int   ROCK = 8;             // rock size each way, in counts (8 steps of 2 counts per sweep)
 
 Adafruit_PWMServoDriver pwm;
-float zero = 0;    // load reading with nothing touching the arm
-float shift = 0;   // how far the arm has given way
-
-enum State { SETTLING, FORWARD, REVERSE };
-const char* stateNames[] = { "SETTLING", "FORWARD", "REVERSE" };
-
-float toMA(float reading) 
-{ 
-    return reading * VREF / ADC_STEPS / SHUNT_OHMS * 1000; 
-}
-
-void logState(State state) 
-{
-    Serial.print(F("micros:")); Serial.print(micros());
-    Serial.print(F(",state:")); Serial.println(stateNames[state]);
-}
-
-void checkCurrent(float mA) 
-{
-    if (mA <= MAX_mA) return;
-    pwm.setPWM(CHANNEL, 0, 4096);   // 4096 = output fully off
-    Serial.println(F("ESTOPPED OVERCURRENT."));
-    while (true) {}
-}
+float up = 0, down = 0;   // average current of the latest sweep each way
+float zero = 0;           // load reading with nothing touching the arm
+float average = 0;        // current averaged over about 1 s, for the cutoff
 
 // Move, then return the average current over one 20 ms servo period.
-float moveAndRead(float us) 
+float moveAndRead(int count)
 {
-    pwm.writeMicroseconds(CHANNEL, us);
+    pwm.setPWM(CHANNEL, 0, count);
     unsigned long start = micros(), sum = 0, n = 0;
     while (micros() - start < 20000) 
     { 
         sum += analogRead(SHUNT_PIN); 
         n++; 
     }
-    float mA = toMA((float)sum / n);
-    checkCurrent(mA);
+    float mA = (float)sum / n * VREF / ADC_STEPS / SHUNT_OHMS * 1000;
     Serial.print(F("micros:")); Serial.print(micros());
     Serial.print(F(",current_mA:"));  Serial.println(mA);
+
+    average += (mA - average) * 0.02;
+    if (average > MAX_mA)
+    {
+        pwm.setPWM(CHANNEL, 0, 4096);   // 4096 = output fully off
+        Serial.println(F("ESTOPPED OVERCURRENT."));
+        while (true) {}
+    }
     return mA;
 }
 
-// Move 2*ROCK_US in 8 steps and average the last 5 (reversing disturbs the first 3).
-float sweep(float from, float to) 
+// Move 2*ROCK in 8 steps and average the last 5 (reversing disturbs the first 3).
+float sweep(int from, int to)
 {
     float sum = 0;
     for (int i = 1; i <= 8; i++) 
@@ -70,36 +53,38 @@ float sweep(float from, float to)
     return sum / 5;
 }
 
-// returns value averaged over 160ms forward minus 160ms reverse (8 steps * 20 ms)
-float measureLoad() 
+void sweepUp()   { up   = sweep(HOME - ROCK, HOME + ROCK); }
+void sweepDown() { down = sweep(HOME + ROCK, HOME - ROCK); }
+
+// Friction cancels in up - down, leaving a signed load.
+void printLoad()
 {
-    float low = HOME_US - ROCK_US;
-    float high = HOME_US + ROCK_US;
-
-    logState(SETTLING);
-    for (int i = 0; i < 5; i++) moveAndRead(low);   // settle at the start
-
-    logState(FORWARD);
-    float up = sweep(low, high);
-
-    logState(REVERSE);
-    float down = sweep(high, low);
-
-    return up - down; // friction cancels, leaving a signed load.
+    Serial.print(F("micros:")); Serial.print(micros());
+    Serial.print(F(",load_mA:"));  Serial.println(up - down - zero);
 }
 
 void setup() 
 {
     Serial.begin(115200);
+    analogReference(INTERNAL);   // 1.1 V
     pwm.begin();
     pwm.setPWMFreq(50);
-    for (int i = 0; i < 50; i++) moveAndRead(HOME_US);   // 1s to reach home
-    zero = measureLoad();                                // measure gravity load
+    for (int i = 0; i < 50; i++) moveAndRead(HOME);   // 1s to reach home
+
+    sweepUp(); sweepDown();      // warm up
+    for (int i = 0; i < 5; i++)  // measure gravity load, hands off
+    {
+        sweepUp(); sweepDown();
+        zero += (up - down) / 5;
+    }
 }
 
-void loop() 
+// A new load after every sweep, not just after a full rock.
+void loop()
 {
-    float load = measureLoad() - zero;
-    Serial.print(F("micros:")); Serial.print(micros());
-    Serial.print(F(",load_mA:"));  Serial.println(load);
+    sweepUp();   
+    printLoad();
+    
+    sweepDown(); 
+    printLoad();
 }
